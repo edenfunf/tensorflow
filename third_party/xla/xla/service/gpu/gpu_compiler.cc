@@ -21,7 +21,6 @@ limitations under the License.
 #include <functional>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,6 +39,7 @@ limitations under the License.
 #include "absl/synchronization/blocking_counter.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/AsmParser/Parser.h"
+#include "llvm/ExecutionEngine/Orc/ThreadSafeModule.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DiagnosticInfo.h"
 #include "llvm/IR/DiagnosticPrinter.h"
@@ -62,8 +62,11 @@ limitations under the License.
 #include "xla/backends/gpu/autotuner/block_level_emitter.h"
 #include "xla/backends/gpu/autotuner/factory.h"
 #include "xla/backends/gpu/autotuner/native_emitter.h"
-#include "xla/backends/gpu/codegen/llvm/llvm_ir_compiler.h"
+#include "xla/backends/gpu/codegen/kernel_compiler.h"
+#include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
+#include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
+#include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/host_execute_thunk.h"
 #include "xla/backends/gpu/runtime/runtime_intrinsics.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
@@ -141,6 +144,8 @@ limitations under the License.
 #include "xla/backends/gpu/transforms/tree_reduction_rewriter.h"
 #include "xla/backends/gpu/transforms/triton_fusion_numerics_verifier.h"
 #include "xla/backends/gpu/transforms/windowed_einsum_handler.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/codegen/llvm_kernel_source.h"
 #include "xla/core/host_offloading/hlo_host_device_type_call_wrapper.h"
 #include "xla/core/host_offloading/host_compute_asyncifier.h"
 #include "xla/hlo/analysis/alias_info.h"
@@ -267,6 +272,7 @@ limitations under the License.
 #include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/gpu/ir_emitter_context.h"
 #include "xla/service/gpu/kernel_reuse_cache.h"
+#include "xla/service/gpu/launch_dimensions.h"
 #include "xla/service/gpu/legacy_gpu_aot_compilation_result.h"
 #include "xla/service/gpu/matmul_utils.h"
 #include "xla/service/gpu/metrics.h"
@@ -322,6 +328,7 @@ limitations under the License.
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/logging.h"
@@ -490,6 +497,59 @@ absl::StatusOr<GpuTopology> InferGpuTopology(
 }
 
 }  // namespace
+
+// Note: This implementation is currently synchronous. The compilation
+// happens fully within this call, and the result is returned
+// as an immediately ready Future.
+class GpuCompiler::GpuKernelCompiler : public KernelCompiler {
+ public:
+  GpuKernelCompiler(GpuCompiler* compiler, HloModule* module,
+                    const Compiler::CompileOptions* options,
+                    const se::DeviceDescription& gpu_device_info,
+                    const DebugOptions& debug_options)
+      : compiler_(compiler),
+        module_(module),
+        options_(options),
+        device_info_(gpu_device_info),
+        debug_options_(debug_options) {}
+
+  tsl::Future<std::unique_ptr<Thunk>> Compile(
+      Thunk::ThunkInfo thunk_info, LlvmKernelSource kernel_source,
+      const std::string& sanitized_kernel_name,
+      const emitters::KernelArguments& kernel_arguments,
+      const LaunchDimensions& launch_dimensions) override {
+    llvm::orc::ThreadSafeModule thread_safe_module =
+        std::move(kernel_source).thread_safe_module();
+    llvm::Module* llvm_module = thread_safe_module.getModuleUnlocked();
+
+    if (pre_optimization_hook_) {
+      pre_optimization_hook_(*llvm_module);
+    }
+
+    ASSIGN_OR_RETURN(GpuCompiler::BackendCompileResult result,
+                     compiler_->CompileSingleModule(
+                         module_->config(), device_info_, module_, llvm_module,
+                         false, *options_, std::nullopt));
+    std::vector<uint8_t> cubin = std::move(result.binary);
+
+    ASSIGN_OR_RETURN(
+        CustomKernel custom_kernel,
+        kernel::CreateOwnedCubinCustomKernel(
+            sanitized_kernel_name, std::move(cubin),
+            kernel_arguments.args().size(), launch_dimensions.block_counts(),
+            launch_dimensions.thread_counts_per_block(), 0));
+
+    return std::make_unique<CustomKernelThunk>(
+        thunk_info, std::move(custom_kernel), kernel_arguments);
+  }
+
+ private:
+  GpuCompiler* compiler_;
+  HloModule* module_;
+  const Compiler::CompileOptions* options_;
+  const se::DeviceDescription device_info_;
+  const DebugOptions debug_options_;
+};
 
 std::unique_ptr<HloPassPipeline> GpuCompiler::GetCublasRewriterPipeline(
     const stream_executor::DeviceDescription& device_description,
@@ -2532,18 +2592,13 @@ GpuCompiler::CompileToBackendResult(
     BufferValue::SizeFunction buffer_size_bytes_function =
         BufferSizeBytesFunction();
 
-    auto llvm_compiler =
-        [&](llvm::Module& llvm_module, const se::DeviceDescription& descr,
-            const DebugOptions& opts) -> absl::StatusOr<std::vector<uint8_t>> {
-      if (user_pre_optimization_hook_) {
-        user_pre_optimization_hook_(llvm_module);
-      }
-      ASSIGN_OR_RETURN(
-          BackendCompileResult result,
-          CompileSingleModule(module->config(), descr, module, &llvm_module,
-                              false, options, std::nullopt));
-      return std::move(result.binary);
-    };
+    GpuKernelCompiler kernel_compiler(this, module, &options, gpu_device_info,
+                                      module->config().debug_options());
+    if (user_pre_optimization_hook_) {
+      kernel_compiler.SetPreOptimizationHook([&](const llvm::Module& module) {
+        user_pre_optimization_hook_(module);
+      });
+    }
 
     // Compile the module to thunks and llvm IR.
     const xla::cpu::TargetMachineOptions* cpu_target_machine_options = nullptr;
@@ -2559,7 +2614,7 @@ GpuCompiler::CompileToBackendResult(
             module, llvm_context, target_triple_, data_layout_, PlatformId(),
             gpu_device_info, alias_info.get(),
             std::move(buffer_size_bytes_function), llvm_options_lock,
-            std::move(llvm_compiler), cpu_target_machine_options));
+            &kernel_compiler, cpu_target_machine_options));
   }
 
   for (const std::unique_ptr<llvm::Module>& llvm_module :
@@ -3186,24 +3241,21 @@ GpuCompiler::LoadExecutableFromAotResult(
       BufferAssignment::FromProto(proto.buffer_assignment(), hlo_module.get(),
                                   BufferSizeBytesFunction(), alias_info.get()));
 
-  auto llvm_compiler =
-      [&](llvm::Module& llvm_module, const se::DeviceDescription& descr,
-          const DebugOptions& opts) -> absl::StatusOr<std::vector<uint8_t>> {
-    if (user_pre_optimization_hook_) {
-      user_pre_optimization_hook_(llvm_module);
-    }
-    CompileOptions compile_options;
-    ASSIGN_OR_RETURN(BackendCompileResult result,
-                     CompileSingleModule(hlo_module->config(), descr,
-                                         hlo_module.get(), &llvm_module, false,
-                                         compile_options, std::nullopt));
-    return std::move(result.binary);
-  };
+  CompileOptions compile_options;
+  GpuKernelCompiler kernel_compiler(this, hlo_module.get(), &compile_options,
+                                    device_description,
+                                    hlo_module->config().debug_options());
+  if (user_pre_optimization_hook_) {
+    kernel_compiler.SetPreOptimizationHook([&](const llvm::Module& module) {
+      user_pre_optimization_hook_(module);
+    });
+  }
+
   IrEmitterContext ir_emitter_context(
       hlo_module.get(), buffer_assignment.get(), &execution_stream_assignment,
       platform_name, device_description, mlir_context(), &llvm_context,
       /*emit_kernels=*/false, llvm::Triple(target_triple()), data_layout(),
-      std::move(llvm_compiler));
+      &kernel_compiler);
 
   absl::string_view cache_file_path =
       hlo_module->config().debug_options().xla_gpu_kernel_cache_file();

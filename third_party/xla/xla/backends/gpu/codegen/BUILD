@@ -354,3 +354,18 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
     ],
 )
+
+cc_library(
+    name = "kernel_compiler",
+    hdrs = ["kernel_compiler.h"],
+    deps = [
+        "//xla:xla_proto_cc",
+        "//xla/backends/gpu/runtime:thunk",
+        "//xla/codegen:llvm_kernel_source",
+        "//xla/codegen/emitters:kernel_arguments",
+        "//xla/service/gpu:launch_dimensions",
+        "//xla/tsl/concurrency:future",
+        "@com_google_absl//absl/functional:any_invocable",
+        "@llvm-project//llvm:Core",
+    ],
+)

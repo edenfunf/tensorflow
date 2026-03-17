@@ -317,6 +317,9 @@ class GpuCompiler : public LLVMCompiler {
   // A MLIR context that can be used by pre-codegen passes. For codegen, we will
   // need to have a context with more dialects registered.
   mlir::MLIRContext mlir_context_;
+
+  class GpuKernelCompiler;
+  friend class GpuKernelCompiler;
 };
 
 }  // namespace gpu
