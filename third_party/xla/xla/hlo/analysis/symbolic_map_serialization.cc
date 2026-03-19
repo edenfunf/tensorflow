@@ -115,6 +115,24 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
     case SymbolicExprType::kFloorDiv:
     case SymbolicExprType::kCeilDiv:
     case SymbolicExprType::kMod: {
+      if (expr.GetType() == SymbolicExprType::kMul) {
+        if (expr.GetRHS().GetType() == SymbolicExprType::kConstant &&
+            expr.GetRHS().GetValue() == -1) {
+          os << "-";
+          PrintImpl(expr.GetLHS(), os, num_dims, var_names,
+                    SymbolicExprType::kMul, /*is_rhs=*/false,
+                    /*is_rhs_of_minus=*/false);
+          return;
+        }
+        if (expr.GetLHS().GetType() == SymbolicExprType::kConstant &&
+            expr.GetLHS().GetValue() == -1) {
+          os << "-";
+          PrintImpl(expr.GetRHS(), os, num_dims, var_names,
+                    SymbolicExprType::kMul, /*is_rhs=*/false,
+                    /*is_rhs_of_minus=*/false);
+          return;
+        }
+      }
       auto bin_op_str = GetBinaryOpString(expr.GetType());
       int prec = GetPrecedence(expr.GetType());
       int parent_prec = parent_type ? GetPrecedence(*parent_type) : 0;
@@ -613,11 +631,15 @@ void Print(const SymbolicMap& map, llvm::raw_ostream& os) {
   for (int i = 0; i < map.GetNumDims(); ++i) {
     os << (i > 0 ? ", " : "") << "d" << i;
   }
-  os << ")[";
-  for (int i = 0; i < map.GetNumSymbols(); ++i) {
-    os << (i > 0 ? ", " : "") << "s" << i;
+  os << ")";
+  if (map.GetNumSymbols() > 0) {
+    os << "[";
+    for (int i = 0; i < map.GetNumSymbols(); ++i) {
+      os << (i > 0 ? ", " : "") << "s" << i;
+    }
+    os << "]";
   }
-  os << "] -> (";
+  os << " -> (";
   for (int i = 0; i < map.GetResults().size(); ++i) {
     if (i > 0) {
       os << ", ";
